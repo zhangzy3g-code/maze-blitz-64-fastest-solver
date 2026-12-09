@@ -9,142 +9,228 @@ Modes (per the competition rules):
     read in grading, so the file mode is tried first.
   * sample check: no /input file present; read stdin, write stdout.
 
-Algorithm: bidirectional breadth-first search over a flat grid padded with
-walls, expanding one full level from each side in turn. Within one level
-expansion every meeting with the other side is collected and the minimum
-total is returned after the level finishes (returning on the first meeting
-found inside a level can overshoot: a meeting found later in the same level,
-or by the other side in the same round, can be shorter). The padded border
-removes all bounds checks: neighbours of an open cell are always in range.
+Algorithm (v2 hybrid, per maze):
+  * Build the open-cell bit int (bit i = cell i open) with a C-level
+    translate + int(s, 2) parse, and the junction fraction: the share of
+    open cells with >= 3 open neighbours, from ~11 whole-grid bit ops.
+  * Junction fraction >= 0.30 -> whole-grid bitset BFS (unidirectional,
+    exact): one Python int per frontier, neighbours by shifts. On wide
+    frontiers (open / rooms / cave / dense / pocket shapes) this is ~5x
+    faster than per-cell BFS because a whole layer costs a handful of
+    big-int ops instead of one Python step per cell.
+  * Otherwise -> optimised per-cell bidirectional BFS (single state
+    bytearray: 0 wall, 1 S-side, 2 unvisited, 3 E-side; one signed
+    distance list). Used for corridor shapes (serpentine / perfect /
+    spiral), where bitset BFS would pay a whole-grid int op per layer
+    for thousands of layers while the frontier is 1-2 cells wide.
+  * Meeting rule (cell path): expand one full level per side in turn;
+    within a level collect every meeting and return the minimum total
+    (returning on the first meeting inside a level can overshoot).
+  * The padded border removes all bounds checks in the cell path;
+    neighbours of an open cell are always in range.
 """
 
 import os
 import sys
 
-WALL = 35  # ord('#')
+# translate table for the open-bit int: '.' 'S' 'E' -> '1', everything else -> '0'
+_TBL01 = bytearray(b"0" * 256)
+for _b in (46, 83, 69):
+    _TBL01[_b] = 49
+_TBL01 = bytes(_TBL01)
+
+# translate table for the cell-BFS state: default open -> 2, '#' -> 0 (wall)
+_TBLC = bytearray(b"\x02" * 256)
+_TBLC[35] = 0
+_TBLC = bytes(_TBLC)
+
+JTHRESH = 0.30
+_MASK_CACHE = {}
 
 
-def shortest(grid, w, s, e):
-    """Shortest S->E steps on padded flat grid `grid` (bytes-like, '#' walls).
+def _masks(n, c_count):
+    """(not_first_col, not_last_col) bit masks for an n-bit grid of width c."""
+    key = (n, c_count)
+    m = _MASK_CACHE.get(key)
+    if m is None:
+        full = (1 << n) - 1
+        first_col = full // ((1 << c_count) - 1)  # bits 0, C, 2C, ...
+        last_col = first_col << (c_count - 1)
+        m = (full ^ first_col, full ^ last_col)
+        _MASK_CACHE[key] = m
+    return m
 
-    `w` is the padded row width; `s`, `e` are flat indices. Returns -1 when
-    unreachable.
+
+def _open_bits(flat):
+    """flat: maze rows concatenated, no newlines. Returns int, bit i = cell i open."""
+    return int(flat[::-1].translate(_TBL01), 2)
+
+
+def _jfrac(openbits, n, c_count):
+    """Fraction of open cells with >= 3 open neighbours (junction density)."""
+    not_first, not_last = _masks(n, c_count)
+    up = openbits >> c_count
+    down = (openbits << c_count) & ((1 << n) - 1)
+    left = (openbits << 1) & not_first
+    right = (openbits >> 1) & not_last
+    j = ((up & down & left) | (up & down & right) |
+         (up & left & right) | (down & left & right)) & openbits
+    return j.bit_count() / openbits.bit_count()
+
+
+def bitset_bfs(openbits, n, c_count, s, e):
+    """Unidirectional bitset BFS. Returns steps S->E, or -1."""
+    not_first, not_last = _masks(n, c_count)
+    e_mask = 1 << e
+    visited = 1 << s
+    frontier = visited
+    level = 0
+    while frontier:
+        level += 1
+        cand = ((frontier << 1) & not_first) | ((frontier >> 1) & not_last) | \
+               (frontier << c_count) | (frontier >> c_count)
+        new = cand & openbits & ~visited
+        if new & e_mask:
+            return level
+        if not new:
+            return -1
+        visited |= new
+        frontier = new
+    return -1
+
+
+def cell_bfs(grid, w, s, e):
+    """Bidirectional per-cell BFS on a flat grid padded with walls.
+
+    state: 0 wall, 1 S-side, 2 unvisited open, 3 E-side.
+    dist: one signed int list, +d for S-side, -d for E-side.
     """
     n = len(grid)
-    dist_s = [0] * n
-    dist_e = [0] * n
-    seen_s = bytearray(n)
-    seen_e = bytearray(n)
-    seen_s[s] = 1
-    seen_e[e] = 1
-    front_s = [s]
-    front_e = [e]
+    state = bytearray(grid.translate(_TBLC))
+    dist = [0] * n
+    state[s] = 1
+    state[e] = 3
+    cur_s = [s]
+    nxt_s = []
+    cur_e = [e]
+    nxt_e = []
     level_s = 0
     level_e = 0
-    while front_s and front_e:
-        # Expand one level from S.
+    while cur_s and cur_e:
         level_s += 1
-        nxt = []
         best = -1
-        for u in front_s:
+        ap = nxt_s.append
+        for u in cur_s:
             v = u - 1
-            if grid[v] != WALL:
-                if seen_e[v]:
-                    t = level_s + dist_e[v]
+            g = state[v]
+            if g >= 2:
+                if g == 2:
+                    state[v] = 1
+                    dist[v] = level_s
+                    ap(v)
+                else:
+                    t = level_s - dist[v]
                     if best < 0 or t < best:
                         best = t
-                elif not seen_s[v]:
-                    seen_s[v] = 1
-                    dist_s[v] = level_s
-                    nxt.append(v)
             v = u + 1
-            if grid[v] != WALL:
-                if seen_e[v]:
-                    t = level_s + dist_e[v]
+            g = state[v]
+            if g >= 2:
+                if g == 2:
+                    state[v] = 1
+                    dist[v] = level_s
+                    ap(v)
+                else:
+                    t = level_s - dist[v]
                     if best < 0 or t < best:
                         best = t
-                elif not seen_s[v]:
-                    seen_s[v] = 1
-                    dist_s[v] = level_s
-                    nxt.append(v)
             v = u - w
-            if grid[v] != WALL:
-                if seen_e[v]:
-                    t = level_s + dist_e[v]
+            g = state[v]
+            if g >= 2:
+                if g == 2:
+                    state[v] = 1
+                    dist[v] = level_s
+                    ap(v)
+                else:
+                    t = level_s - dist[v]
                     if best < 0 or t < best:
                         best = t
-                elif not seen_s[v]:
-                    seen_s[v] = 1
-                    dist_s[v] = level_s
-                    nxt.append(v)
             v = u + w
-            if grid[v] != WALL:
-                if seen_e[v]:
-                    t = level_s + dist_e[v]
+            g = state[v]
+            if g >= 2:
+                if g == 2:
+                    state[v] = 1
+                    dist[v] = level_s
+                    ap(v)
+                else:
+                    t = level_s - dist[v]
                     if best < 0 or t < best:
                         best = t
-                elif not seen_s[v]:
-                    seen_s[v] = 1
-                    dist_s[v] = level_s
-                    nxt.append(v)
         if best >= 0:
             return best
-        front_s = nxt
-        if not front_s:
+        cur_s, nxt_s = nxt_s, cur_s
+        nxt_s.clear()
+        if not cur_s:
             break
-        # Expand one level from E.
         level_e += 1
-        nxt = []
         best = -1
-        for u in front_e:
+        ap = nxt_e.append
+        for u in cur_e:
             v = u - 1
-            if grid[v] != WALL:
-                if seen_s[v]:
-                    t = dist_s[v] + level_e
-                    if best < 0 or t < best:
-                        best = t
-                elif not seen_e[v]:
-                    seen_e[v] = 1
-                    dist_e[v] = level_e
-                    nxt.append(v)
+            g = state[v]
+            if g == 2:
+                state[v] = 3
+                dist[v] = -level_e
+                ap(v)
+            elif g == 1:
+                t = dist[v] + level_e
+                if best < 0 or t < best:
+                    best = t
             v = u + 1
-            if grid[v] != WALL:
-                if seen_s[v]:
-                    t = dist_s[v] + level_e
-                    if best < 0 or t < best:
-                        best = t
-                elif not seen_e[v]:
-                    seen_e[v] = 1
-                    dist_e[v] = level_e
-                    nxt.append(v)
+            g = state[v]
+            if g == 2:
+                state[v] = 3
+                dist[v] = -level_e
+                ap(v)
+            elif g == 1:
+                t = dist[v] + level_e
+                if best < 0 or t < best:
+                    best = t
             v = u - w
-            if grid[v] != WALL:
-                if seen_s[v]:
-                    t = dist_s[v] + level_e
-                    if best < 0 or t < best:
-                        best = t
-                elif not seen_e[v]:
-                    seen_e[v] = 1
-                    dist_e[v] = level_e
-                    nxt.append(v)
+            g = state[v]
+            if g == 2:
+                state[v] = 3
+                dist[v] = -level_e
+                ap(v)
+            elif g == 1:
+                t = dist[v] + level_e
+                if best < 0 or t < best:
+                    best = t
             v = u + w
-            if grid[v] != WALL:
-                if seen_s[v]:
-                    t = dist_s[v] + level_e
-                    if best < 0 or t < best:
-                        best = t
-                elif not seen_e[v]:
-                    seen_e[v] = 1
-                    dist_e[v] = level_e
-                    nxt.append(v)
+            g = state[v]
+            if g == 2:
+                state[v] = 3
+                dist[v] = -level_e
+                ap(v)
+            elif g == 1:
+                t = dist[v] + level_e
+                if best < 0 or t < best:
+                    best = t
         if best >= 0:
             return best
-        front_e = nxt
+        cur_e, nxt_e = nxt_e, cur_e
+        nxt_e.clear()
     return -1
 
 
 def solve_one(rows, r_count, c_count):
     """Solve one maze given its R row byte-strings."""
+    flat = b"".join(rows)
+    n = r_count * c_count
+    si = flat.find(b"S")
+    ei = flat.find(b"E")
+    openbits = _open_bits(flat)
+    if _jfrac(openbits, n, c_count) >= JTHRESH:
+        return bitset_bfs(openbits, n, c_count, si, ei)
     w = c_count + 2
     grid = bytearray(b"#" * (w * (r_count + 2)))
     s = -1
@@ -159,7 +245,7 @@ def solve_one(rows, r_count, c_count):
         j = row.find(b"E")
         if j >= 0:
             e = base + j
-    return shortest(grid, w, s, e)
+    return cell_bfs(grid, w, s, e)
 
 
 def solve_all(data):
