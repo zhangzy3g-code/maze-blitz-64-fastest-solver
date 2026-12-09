@@ -1,4 +1,28 @@
 # ---------------------------------------------------------------------------
+# v4 (2026-12-09) -- v3 + two measured changes (see VERIFY-V4.md):
+#   * route threshold 0.10 -> 0.05: the practice 112x59 perfect maze
+#     (jf=0.066, ans=922) takes bitset 0.87ms vs cell 1.43ms; all 3 mazes
+#     in the (0.05,0.10) band in the 464-maze suite are bitset winners;
+#     long-answer mazes (ans>1200) all have jf=0 and go through strip,
+#     so the threshold does not touch them.
+#   * bitset E-check parity skip: E is first reached at a level L with
+#     L == Manhattan(S,E) (mod 2) (grid is bipartite, each step flips the
+#     checkerboard colour), so the (new & e_mask) AND is skipped on
+#     mismatched-parity levels -- exact, halves E-check ANDs.
+#   * REJECTED after measurement: E-dead-end pocket-probe extension
+#     (deg(E)<=1, 8 levels, jf<0.85): net wash -- saves ~0.03x on
+#     unreachable mazes but wastes as much on reachable dead-end mazes
+#     (serpentine endpoints have deg==1, so it fires on all of f10);
+#     v3 probe kept unchanged. Also rejected: DFS (wrong on prim --
+#     unmarked state bug, then 3-10x slower than bidir cell BFS; only
+#     wins on true trees, hidden 'perfect' mazes have cycles),
+#     bidirectional bitset (int saturates at ~R levels, no saving on
+#     long-answer mazes), 2-level diamond expansion (~2-4% at best,
+#     high risk), jfrac sampling (misroute risk), parse row-reverse
+#     (~0.04ms practice, touches core layout).
+# Suite: v3 51.7ms -> v4 50.8ms (0.98x); practice 7.05ms -> 6.47ms (0.92x).
+# Platform target: cpu_us < 7,000 (top 3 was 4,000/6,200/7,000 on 2026-12-09).
+# ---------------------------------------------------------------------------
 # v3 (2026-12-09) -- tuned constants, measured on a synthetic 12-test suite
 # built to the kit RULES spec (64 small / 64 random / 64 mixed / 37 dense /
 # 31 mixed / 29 rooms / 19 open / 26 pockets / 19 caves / 39 serpentine /
@@ -28,7 +52,7 @@ import os
 import sys
 
 # Tuned constants (see header).
-THRESH = 0.10          # junction fraction at/above which bitset BFS wins
+THRESH = 0.05          # junction fraction at/above which bitset BFS wins
 STRIP_BUDGET = 2       # leaf-stripping rounds
 STRIP_MIN_N = 512      # strip only for mazes with >= this many cells
 PROBE_MIN_JF = 0.85    # pocket probe only for very dense mazes
@@ -65,11 +89,12 @@ def bitset_bfs_g(ob, W, s_bit, e_bit, si, ei):
     frontier = 1 << s_bit
     level = 0
     manh = abs(si // W - ei // W) + abs(si % W - ei % W)
+    parity = manh & 1
     while frontier:
         level += 1
         cand = (frontier >> 1) | (frontier << 1) | (frontier >> W) | (frontier << W)
         new = cand & avail
-        if level >= manh and (new & e_mask):
+        if level >= manh and (level & 1) == parity and (new & e_mask):
             return level
         if not new:
             return -1
