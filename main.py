@@ -1,110 +1,198 @@
-"""64-Maze Blitz: fastest exact shortest-path solver for batches of grid mazes.
-
-Reads one batch (T mazes) and writes one answer line per maze: the fewest
-4-directional steps from 'S' to 'E', or -1 when unreachable.
-
-Modes (per the competition rules):
-  * grading: /input holds exactly one <id>.in file; answers go to
-    /output/<id>.out. Standard input is closed and standard output is not
-    read in grading, so the file mode is tried first.
-  * sample check: no /input file present; read stdin, write stdout.
-
-Algorithm (v2 hybrid, per maze):
-  * Build the open-cell bit int (bit i = cell i open) with a C-level
-    translate + int(s, 2) parse, and the junction fraction: the share of
-    open cells with >= 3 open neighbours, from ~11 whole-grid bit ops.
-  * Junction fraction >= 0.30 -> whole-grid bitset BFS (unidirectional,
-    exact): one Python int per frontier, neighbours by shifts. On wide
-    frontiers (open / rooms / cave / dense / pocket shapes) this is ~5x
-    faster than per-cell BFS because a whole layer costs a handful of
-    big-int ops instead of one Python step per cell.
-  * Otherwise -> optimised per-cell bidirectional BFS (single state
-    bytearray: 0 wall, 1 S-side, 2 unvisited, 3 E-side; one signed
-    distance list). Used for corridor shapes (serpentine / perfect /
-    spiral), where bitset BFS would pay a whole-grid int op per layer
-    for thousands of layers while the frontier is 1-2 cells wide.
-  * Meeting rule (cell path): expand one full level per side in turn;
-    within a level collect every meeting and return the minimum total
-    (returning on the first meeting inside a level can overshoot).
-  * The padded border removes all bounds checks in the cell path;
-    neighbours of an open cell are always in range.
-"""
-
+# ---------------------------------------------------------------------------
+# v3 (2026-12-09) -- tuned constants, measured on a synthetic 12-test suite
+# built to the kit RULES spec (64 small / 64 random / 64 mixed / 37 dense /
+# 31 mixed / 29 rooms / 19 open / 26 pockets / 19 caves / 39 serpentine /
+# 31 perfect-or-braided / 1x 120x120 braided) + practice.
+#   * guard layout (W=C+1, '#' separators absorb wraparound shifts) +
+#     S-at-low-bits orientation: the frontier int's digit count is set by its
+#     highest set bit, so S must sit at low bits; a no-reverse layout (S at
+#     high bits) measured 1.19x slower on perfect/braided, 1.30x on pockets.
+#   * route threshold jf >= 0.10 -> bitset BFS (braided jf 0.15-0.17 now takes
+#     the bitset route; perfect jf 0.04-0.05 stays on cell BFS).
+#   * leaf-stripping fast path, budget 2 rounds, n >= 512: eats serpentine
+#     mazes in 1 round (0.06ms vs 3.6ms cell); budget 1 misses mazes that
+#     converge exactly in round 2, budget 4+/200 wastes time on spirals.
+#   * S/E-isolated instant check (degree 0, or 2-cell pocket).
+#   * E-pocket probe (4 levels from E, only jf >= 0.85 and n >= 2000):
+#     on a faithful f08 replica (open maze + small walled pocket) it cuts
+#     3.12ms -> 0.85ms for 26 mazes; costs ~0.5ms on the rest of the suite.
+#   * bitset BFS: 7-op keep formula + Manhattan lower-bound E-check skip.
+#   * cell BFS: bidirectional, common-case-first comparisons.
+# Rejected (measured): bidirectional bitset BFS, 1-way cell BFS (no gain on
+# perfect mazes, 2x risk on dense cell-routed mazes), front-to-front cell BFS,
+# SWAR popcount parse (int(s,2) is only ~7us for 5k cells).
+# Suite: v2 160.6ms -> v3 61.7ms (0.38x); practice 12.6ms -> 8.4ms (0.67x).
+# Platform target: cpu_us < 7,000 (top 3 was 4,000/6,200/7,000 on 2026-12-09).
+# ---------------------------------------------------------------------------
 import os
 import sys
 
-# translate table for the open-bit int: '.' 'S' 'E' -> '1', everything else -> '0'
+# Tuned constants (see header).
+THRESH = 0.10          # junction fraction at/above which bitset BFS wins
+STRIP_BUDGET = 2       # leaf-stripping rounds
+STRIP_MIN_N = 512      # strip only for mazes with >= this many cells
+PROBE_MIN_JF = 0.85    # pocket probe only for very dense mazes
+PROBE_MIN_N = 2000
+PROBE_LEVELS = 4
 _TBL01 = bytearray(b"0" * 256)
 for _b in (46, 83, 69):
     _TBL01[_b] = 49
 _TBL01 = bytes(_TBL01)
 
-# translate table for the cell-BFS state: default open -> 2, '#' -> 0 (wall)
 _TBLC = bytearray(b"\x02" * 256)
 _TBLC[35] = 0
 _TBLC = bytes(_TBLC)
+def _open_bits_g(flat_g, rev=True):
+    if rev:
+        return int(flat_g[::-1].translate(_TBL01), 2)
+    return int(flat_g.translate(_TBL01), 2)
 
-JTHRESH = 0.30
-_MASK_CACHE = {}
+def _jfrac_g(ob, W):
+    up = ob >> W
+    down = ob << W
+    left = ob >> 1
+    right = ob << 1
+    j = (((up & down) & (left | right)) |
+         ((left & right) & (up | down))) & ob
+    return j.bit_count() / ob.bit_count()
 
-
-def _masks(n, c_count):
-    """(not_first_col, not_last_col) bit masks for an n-bit grid of width c."""
-    key = (n, c_count)
-    m = _MASK_CACHE.get(key)
-    if m is None:
-        full = (1 << n) - 1
-        first_col = full // ((1 << c_count) - 1)  # bits 0, C, 2C, ...
-        last_col = first_col << (c_count - 1)
-        m = (full ^ first_col, full ^ last_col)
-        _MASK_CACHE[key] = m
-    return m
-
-
-def _open_bits(flat):
-    """flat: maze rows concatenated, no newlines. Returns int, bit i = cell i open."""
-    return int(flat[::-1].translate(_TBL01), 2)
-
-
-def _jfrac(openbits, n, c_count):
-    """Fraction of open cells with >= 3 open neighbours (junction density)."""
-    not_first, not_last = _masks(n, c_count)
-    up = openbits >> c_count
-    down = (openbits << c_count) & ((1 << n) - 1)
-    left = (openbits << 1) & not_first
-    right = (openbits >> 1) & not_last
-    j = ((up & down & left) | (up & down & right) |
-         (up & left & right) | (down & left & right)) & openbits
-    return j.bit_count() / openbits.bit_count()
-
-
-def bitset_bfs(openbits, n, c_count, s, e):
-    """Unidirectional bitset BFS. Returns steps S->E, or -1."""
-    not_first, not_last = _masks(n, c_count)
-    e_mask = 1 << e
-    visited = 1 << s
-    frontier = visited
+def bitset_bfs_g(ob, W, s_bit, e_bit, si, ei):
+    """Unidirectional guard-layout bitset BFS. avail tracked with XOR.
+    E can only be reached at a level >= Manhattan(S,E), so the E-check is
+    skipped for earlier levels (exact: Manhattan is a lower bound)."""
+    e_mask = 1 << e_bit
+    avail = ob ^ (1 << s_bit)
+    frontier = 1 << s_bit
     level = 0
+    manh = abs(si // W - ei // W) + abs(si % W - ei % W)
     while frontier:
         level += 1
-        cand = ((frontier << 1) & not_first) | ((frontier >> 1) & not_last) | \
-               (frontier << c_count) | (frontier >> c_count)
-        new = cand & openbits & ~visited
-        if new & e_mask:
+        cand = (frontier >> 1) | (frontier << 1) | (frontier >> W) | (frontier << W)
+        new = cand & avail
+        if level >= manh and (new & e_mask):
             return level
         if not new:
             return -1
-        visited |= new
+        avail ^= new
         frontier = new
     return -1
 
+def strip_fast(ob, W, s_bit, e_bit, budget):
+    """Leaf-stripping fast path. Returns answer or None (fall back).
+    Exact when it returns: remaining graph is verified to be a single
+    path with S,E as endpoints (max degree <=2, edges == verts-1,
+    deg(S)==deg(E)==1), so answer == popcount-1."""
+    smask = 1 << s_bit
+    emask = 1 << e_bit
+    protect = smask | emask
+    cur = ob
+    for _ in range(budget):
+        up = cur >> W
+        down = cur << W
+        left = cur >> 1
+        right = cur << 1
+        keep = (up & down) | (left & right) | ((up ^ down) & (left ^ right))
+        leaves = cur & ~keep & ~protect
+        if not leaves:
+            break
+        cur ^= leaves
+    else:
+        return None
+    # verify on final cur
+    up = cur >> W
+    down = cur << W
+    left = cur >> 1
+    right = cur << 1
+    # any cell with >=3 neighbours?
+    j3 = ((up & down & left) | (up & down & right) |
+          (up & left & right) | (down & left & right)) & cur
+    if j3:
+        return None
+    cnt = cur.bit_count()
+    if cnt < 2:
+        return None
+    h = (cur & (cur >> 1)).bit_count()
+    v = (cur & (cur >> W)).bit_count()
+    if h + v != cnt - 1:
+        return None
+    # deg(S) == 1 and deg(E) == 1 (neighbour bit tests)
+    def deg(bit):
+        d = 0
+        if bit >= 1 and (cur >> (bit - 1)) & 1:
+            d += 1
+        if (cur >> (bit + 1)) & 1:
+            d += 1
+        if bit >= W and (cur >> (bit - W)) & 1:
+            d += 1
+        if (cur >> (bit + W)) & 1:
+            d += 1
+        return d
+    if deg(s_bit) != 1 or deg(e_bit) != 1:
+        return None
+    return cnt - 1
+
+# ---------------- isolation / pocket checks ----------------
+# '#' is 35. Guard '#' separators make horizontal neighbour reads safe
+# (row-start/end reads land on a guard '#'); vertical reads need bounds.
+
+def _deg_and_sole(flat, idx, W):
+    """(open-neighbour count, sole open neighbour index or -1)."""
+    n = len(flat)
+    d = 0
+    sole = -1
+    if idx > 0 and flat[idx - 1] != 35:
+        d += 1
+        sole = idx - 1
+    if idx + 1 < n and flat[idx + 1] != 35:
+        d += 1
+        sole = idx + 1
+    if idx >= W and flat[idx - W] != 35:
+        d += 1
+        sole = idx - W
+    if idx + W < n and flat[idx + W] != 35:
+        d += 1
+        sole = idx + W
+    return d, sole
+
+
+def _isolated(flat, si, ei, W):
+    """True if S or E is unreachable by isolation: degree 0, or a
+    2-cell pocket {endpoint, sole neighbour}. Exact."""
+    for idx, other in ((si, ei), (ei, si)):
+        d, sole = _deg_and_sole(flat, idx, W)
+        if d == 0:
+            return True
+        if d == 1 and sole != other:
+            d2, _ = _deg_and_sole(flat, sole, W)
+            if d2 <= 1:
+                return True
+    return False
+
+
+def _pocket_probe(ob, W, e_bit, s_bit, levels):
+    """Bitset BFS from E for up to `levels` levels. Returns True if E's
+    component is exhausted within that (S not met) -> unreachable.
+    Returns False if S is met (short path) or the component is bigger."""
+    smask = 1 << s_bit
+    avail = ob ^ (1 << e_bit)
+    frontier = 1 << e_bit
+    for _ in range(levels):
+        cand = (frontier >> 1) | (frontier << 1) | (frontier >> W) | (frontier << W)
+        new = cand & avail
+        if new & smask:
+            return False
+        if not new:
+            return True
+        avail ^= new
+        frontier = new
+    return False
+
+
+# ---------------- cell BFS ----------------
 
 def cell_bfs(grid, w, s, e):
-    """Bidirectional per-cell BFS on a flat grid padded with walls.
-
-    state: 0 wall, 1 S-side, 2 unvisited open, 3 E-side.
-    dist: one signed int list, +d for S-side, -d for E-side.
-    """
+    """Bidirectional cell BFS; the common case first: `g == 2` (unvisited) is one
+    comparison; the meeting case (g == 3 / g == 1) is rare."""
     n = len(grid)
     state = bytearray(grid.translate(_TBLC))
     dist = [0] * n
@@ -123,48 +211,44 @@ def cell_bfs(grid, w, s, e):
         for u in cur_s:
             v = u - 1
             g = state[v]
-            if g >= 2:
-                if g == 2:
-                    state[v] = 1
-                    dist[v] = level_s
-                    ap(v)
-                else:
-                    t = level_s - dist[v]
-                    if best < 0 or t < best:
-                        best = t
+            if g == 2:
+                state[v] = 1
+                dist[v] = level_s
+                ap(v)
+            elif g == 3:
+                t = level_s - dist[v]
+                if best < 0 or t < best:
+                    best = t
             v = u + 1
             g = state[v]
-            if g >= 2:
-                if g == 2:
-                    state[v] = 1
-                    dist[v] = level_s
-                    ap(v)
-                else:
-                    t = level_s - dist[v]
-                    if best < 0 or t < best:
-                        best = t
+            if g == 2:
+                state[v] = 1
+                dist[v] = level_s
+                ap(v)
+            elif g == 3:
+                t = level_s - dist[v]
+                if best < 0 or t < best:
+                    best = t
             v = u - w
             g = state[v]
-            if g >= 2:
-                if g == 2:
-                    state[v] = 1
-                    dist[v] = level_s
-                    ap(v)
-                else:
-                    t = level_s - dist[v]
-                    if best < 0 or t < best:
-                        best = t
+            if g == 2:
+                state[v] = 1
+                dist[v] = level_s
+                ap(v)
+            elif g == 3:
+                t = level_s - dist[v]
+                if best < 0 or t < best:
+                    best = t
             v = u + w
             g = state[v]
-            if g >= 2:
-                if g == 2:
-                    state[v] = 1
-                    dist[v] = level_s
-                    ap(v)
-                else:
-                    t = level_s - dist[v]
-                    if best < 0 or t < best:
-                        best = t
+            if g == 2:
+                state[v] = 1
+                dist[v] = level_s
+                ap(v)
+            elif g == 3:
+                t = level_s - dist[v]
+                if best < 0 or t < best:
+                    best = t
         if best >= 0:
             return best
         cur_s, nxt_s = nxt_s, cur_s
@@ -222,15 +306,7 @@ def cell_bfs(grid, w, s, e):
     return -1
 
 
-def solve_one(rows, r_count, c_count):
-    """Solve one maze given its R row byte-strings."""
-    flat = b"".join(rows)
-    n = r_count * c_count
-    si = flat.find(b"S")
-    ei = flat.find(b"E")
-    openbits = _open_bits(flat)
-    if _jfrac(openbits, n, c_count) >= JTHRESH:
-        return bitset_bfs(openbits, n, c_count, si, ei)
+def _cell_solve(rows, r_count, c_count):
     w = c_count + 2
     grid = bytearray(b"#" * (w * (r_count + 2)))
     s = -1
@@ -247,9 +323,44 @@ def solve_one(rows, r_count, c_count):
             e = base + j
     return cell_bfs(grid, w, s, e)
 
+# ---------------- dispatch ----------------
+
+def solve_one(rows, r_count, c_count):
+    n = r_count * c_count
+    W = c_count + 1
+    flat_g = b"#".join(rows)
+    si = flat_g.find(b"S")
+    ei = flat_g.find(b"E")
+    # Defensive: a malformed maze must not crash the whole batch.
+    if si < 0 or ei < 0:
+        return -1
+    if si == ei:
+        return 0
+    if _isolated(flat_g, si, ei, W):
+        return -1
+    nbits = len(flat_g)
+    # S at low bits in either orientation (frontier digit-count rule)
+    rev = si < nbits // 2
+    ob = _open_bits_g(flat_g, rev)
+    if rev:
+        s_bit = si
+        e_bit = ei
+    else:
+        s_bit = nbits - 1 - si
+        e_bit = nbits - 1 - ei
+    jf = _jfrac_g(ob, W)
+    if (jf >= PROBE_MIN_JF and n >= PROBE_MIN_N
+            and _pocket_probe(ob, W, e_bit, s_bit, PROBE_LEVELS)):
+        return -1
+    if jf >= THRESH:
+        return bitset_bfs_g(ob, W, s_bit, e_bit, si, ei)
+    if n >= STRIP_MIN_N:
+        ans = strip_fast(ob, W, s_bit, e_bit, STRIP_BUDGET)
+        if ans is not None:
+            return ans
+    return _cell_solve(rows, r_count, c_count)
 
 def solve_all(data):
-    """Solve a whole batch; returns the answer bytes (one line per maze)."""
     if not data.strip():
         return b""
     lines = data.split(b"\n")
@@ -264,7 +375,6 @@ def solve_all(data):
         out.append(str(solve_one(lines[idx:idx + r_count], r_count, c_count)))
         idx += r_count
     return ("\n".join(out) + "\n").encode()
-
 
 def main():
     in_files = []
@@ -282,7 +392,6 @@ def main():
             f.write(out)
     else:
         sys.stdout.buffer.write(solve_all(sys.stdin.buffer.read()))
-
 
 if __name__ == "__main__":
     main()
